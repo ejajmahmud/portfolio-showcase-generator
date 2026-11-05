@@ -134,12 +134,12 @@ def normalize_website_type(wt: Optional[str]) -> str:
     return "Business"
 
 DEFAULT_SETTINGS = {
-    "target_site": "https://wwwdev.shinjiru.com.my",
-    "portfolio_page_url": "https://wwwdev.shinjiru.com.my/web-design/web-design-portfolios/",
-    "sync_endpoint": "https://wwwdev.shinjiru.com.my/wp-json/shinjiru-portfolio/v1/sync",
-    "rollback_endpoint": "https://wwwdev.shinjiru.com.my/wp-json/shinjiru-portfolio/v1/rollback",
-    "health_endpoint": "https://wwwdev.shinjiru.com.my/wp-json/shinjiru-portfolio/v1/health",
-    "secret_token": "shj_fd3a62ff2a7a5a60f110b4e2e028bdc6b830b9374cdf2ad2",
+    "target_site": "https://www.shinjiru.com.my",
+    "portfolio_page_url": "https://www.shinjiru.com.my/web-design/web-design-portfolio/",
+    "sync_endpoint": "https://www.shinjiru.com.my/wp-json/shinjiru-portfolio/v1/sync",
+    "rollback_endpoint": "https://www.shinjiru.com.my/wp-json/shinjiru-portfolio/v1/rollback",
+    "health_endpoint": "https://www.shinjiru.com.my/wp-json/shinjiru-portfolio/v1/health",
+    "secret_token": "shj_b56790ebd7765d6c1a33b59ed6f5e32c596813cbd6fb42db",
     "auto_publish_on_approve": True
 }
 
@@ -151,6 +151,15 @@ def get_sync_settings() -> Dict[str, Any]:
                 saved = json.load(f)
                 settings = dict(DEFAULT_SETTINGS)
                 settings.update(saved)
+                # Auto-heal legacy wwwdev endpoints if target is production
+                target = settings.get("target_site", "").rstrip("/")
+                if "shinjiru.com.my" in target and "wwwdev" not in target:
+                    if "wwwdev" in settings.get("rollback_endpoint", ""):
+                        settings["rollback_endpoint"] = f"{target}/wp-json/shinjiru-portfolio/v1/rollback"
+                    if "wwwdev" in settings.get("health_endpoint", ""):
+                        settings["health_endpoint"] = f"{target}/wp-json/shinjiru-portfolio/v1/health"
+                    if "wwwdev" in settings.get("sync_endpoint", ""):
+                        settings["sync_endpoint"] = f"{target}/wp-json/shinjiru-portfolio/v1/sync"
                 return settings
         except Exception:
             return dict(DEFAULT_SETTINGS)
@@ -159,6 +168,21 @@ def get_sync_settings() -> Dict[str, Any]:
 def save_sync_settings(new_settings: Dict[str, Any]) -> Dict[str, Any]:
     current = get_sync_settings()
     current.update(new_settings)
+
+    # Automatically synchronize rollback and health endpoints
+    target = current.get("target_site", "").rstrip("/")
+    if target:
+        if not current.get("rollback_endpoint") or ("wwwdev" in current.get("rollback_endpoint", "") and "wwwdev" not in target):
+            current["rollback_endpoint"] = f"{target}/wp-json/shinjiru-portfolio/v1/rollback"
+        if not current.get("health_endpoint") or ("wwwdev" in current.get("health_endpoint", "") and "wwwdev" not in target):
+            current["health_endpoint"] = f"{target}/wp-json/shinjiru-portfolio/v1/health"
+        if not current.get("sync_endpoint") or ("wwwdev" in current.get("sync_endpoint", "") and "wwwdev" not in target):
+            current["sync_endpoint"] = f"{target}/wp-json/shinjiru-portfolio/v1/sync"
+    elif current.get("sync_endpoint"):
+        base_endpoint = current["sync_endpoint"].rsplit("/", 1)[0]
+        current["rollback_endpoint"] = f"{base_endpoint}/rollback"
+        current["health_endpoint"] = f"{base_endpoint}/health"
+
     os.makedirs(EXPORTS_DIR, exist_ok=True)
     with open(SYNC_CONFIG_FILE, "w", encoding="utf-8") as f:
         json.dump(current, f, indent=2)
@@ -243,20 +267,27 @@ def sync_showcase_to_shinjiru(
         }
     )
 
-    with urllib.request.urlopen(req, context=_get_ssl_context(), timeout=3) as resp:
+    with urllib.request.urlopen(req, context=_get_ssl_context(), timeout=30) as resp:
         res = json.loads(resp.read().decode("utf-8"))
         res["portfolio_page_url"] = settings.get("portfolio_page_url")
         return res
 
-def rollback_showcase_from_shinjiru(slug: str) -> Dict[str, Any]:
+def rollback_showcase_from_shinjiru(slug: str, remote_url: Optional[str] = None) -> Dict[str, Any]:
     """
     Rolls back and unpublishes a showcase from Shinjiru Web Design Portfolio.
+    Auto-detects 404 (already deleted) and handles host discrepancies gracefully.
     """
     settings = get_sync_settings()
     rb_url = settings.get("rollback_endpoint")
     token = settings.get("secret_token")
 
-    payload = {"slug": slug.strip()}
+    # If the showcase was originally synced to another site, prefer the proper rollback endpoint
+    if remote_url and "shinjiru.com.my" in remote_url:
+        parsed = urllib.parse.urlparse(remote_url)
+        origin = f"{parsed.scheme}://{parsed.netloc}"
+        rb_url = f"{origin}/wp-json/shinjiru-portfolio/v1/rollback"
+
+    payload = {"slug": slug.strip(), "sync_token": token}
 
     req = urllib.request.Request(
         rb_url,
@@ -264,9 +295,26 @@ def rollback_showcase_from_shinjiru(slug: str) -> Dict[str, Any]:
         headers={
             "Content-Type": "application/json",
             "X-Shinjiru-Sync-Token": token,
+            "Authorization": f"Bearer {token}",
             "User-Agent": "PortfolioStudio/1.0"
         }
     )
 
-    with urllib.request.urlopen(req, context=_get_ssl_context(), timeout=15) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, context=_get_ssl_context(), timeout=15) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        # If remote site returns 404 (not found), item is already unlinked/absent on WordPress
+        if e.code == 404:
+            return {
+                "success": True,
+                "message": f"Showcase '{slug}' was already unlinked or not present on remote site. Status reset to draft.",
+                "already_unlinked": True
+            }
+        # If obsolete dev site or 401 Unauthorized on a legacy endpoint
+        body = ""
+        try:
+            body = e.read().decode("utf-8")
+        except Exception:
+            pass
+        raise RuntimeError(f"Remote rollback error ({e.code}): {body or e.reason}")

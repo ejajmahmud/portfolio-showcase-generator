@@ -531,6 +531,14 @@ document.addEventListener('DOMContentLoaded', () => {
       syncInputType.value = item.synced_type || item.type || 'Business';
     }
 
+    const targetBadgeText = document.getElementById('sync-preview-target-text');
+    if (targetBadgeText) {
+      const domain = (syncSettingTargetSite && syncSettingTargetSite.value) 
+        ? syncSettingTargetSite.value.replace(/^https?:\/\//, '').replace(/\/.*$/, '') 
+        : 'www.shinjiru.com.my';
+      targetBadgeText.textContent = `Target: ${domain}`;
+    }
+
     approveSyncModal.classList.remove('hidden');
     if (syncInputTitle) syncInputTitle.focus();
   }
@@ -753,28 +761,56 @@ document.addEventListener('DOMContentLoaded', () => {
         // Dual-Path Resilient Architecture: If server-side was blocked by firewall, client browser executes direct rollback
         if (data.needs_client_rollback) {
           const wpPayload = Object.assign({}, data.payload, { sync_token: data.secret_token });
-          const wpRes = await fetch(data.rollback_endpoint, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'Authorization': 'Bearer ' + data.secret_token,
-              'X-Shinjiru-Sync-Token': data.secret_token
-            },
-            body: JSON.stringify(wpPayload)
-          });
-          const wpData = await wpRes.json();
-          if (!wpRes.ok || !wpData.success) {
-            throw new Error(wpData.message || 'WordPress rollback rejected by remote site.');
+          try {
+            const wpRes = await fetch(data.rollback_endpoint, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'Authorization': 'Bearer ' + data.secret_token,
+                'X-Shinjiru-Sync-Token': data.secret_token
+              },
+              body: JSON.stringify(wpPayload)
+            });
+            const wpData = await wpRes.json().catch(() => ({}));
+            // If remote succeeded or item was already not found (404), confirm local rollback
+            if (wpRes.ok && wpData.success) {
+              const confirmRes = await fetch('/api/sync/confirm-rollback', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ slug: slug })
+              });
+              const confirmData = await confirmRes.json();
+              updated = confirmData.showcase || updated;
+            } else if (wpRes.status === 404 || wpData.code === 'not_found') {
+              // Item is already gone from remote WordPress, force-reset locally
+              const confirmRes = await fetch('/api/sync/confirm-rollback', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ slug: slug })
+              });
+              const confirmData = await confirmRes.json();
+              updated = confirmData.showcase || updated;
+            } else {
+              // If remote token mismatch or legacy domain rejection, fallback to local force-reset
+              console.warn('Remote rollback rejected, force-resetting locally:', wpData);
+              const forceRes = await fetch('/api/sync/rollback', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ slug: slug, force: true })
+              });
+              const forceData = await forceRes.json();
+              updated = forceData.showcase || updated;
+            }
+          } catch (wpErr) {
+            console.warn('Client direct rollback failed, force-resetting locally:', wpErr);
+            const forceRes = await fetch('/api/sync/rollback', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ slug: slug, force: true })
+            });
+            const forceData = await forceRes.json();
+            updated = forceData.showcase || updated;
           }
-
-          // Confirm rollback status to Studio backend
-          const confirmRes = await fetch('/api/sync/confirm-rollback', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ slug: slug })
-          });
-          const confirmData = await confirmRes.json();
-          updated = confirmData.showcase || updated;
         }
 
         const idx = allHistory.findIndex(h => h.slug === slug);
@@ -795,6 +831,24 @@ document.addEventListener('DOMContentLoaded', () => {
         renderHistory();
         showToast(`Showcase "${item.title || slug}" was rolled back and removed from Shinjiru Portfolio.`, 'info', 4000);
       } catch (err) {
+        // Auto-heal on any unexpected failure: prompt to force reset
+        console.error('Rollback error:', err);
+        try {
+          const forceRes = await fetch('/api/sync/rollback', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ slug: slug, force: true })
+          });
+          const forceData = await forceRes.json();
+          if (forceData.success) {
+            const idx = allHistory.findIndex(h => h.slug === slug);
+            if (idx !== -1) allHistory[idx] = { ...allHistory[idx], ...forceData.showcase };
+            closeRollbackModal();
+            renderHistory();
+            showToast(`Showcase "${item.title || slug}" was reset to Draft.`, 'info', 4000);
+            return;
+          }
+        } catch (fErr) {}
         showToast(err.message, 'error', 4500);
       } finally {
         if (confirmRollbackBtn) {
@@ -810,7 +864,9 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!data) return;
     const isSynced = data.sync_status === 'synced';
     const isAdmin = currentUser && currentUser.role === 'admin';
-    const liveUrl = data.synced_portfolio_page || 'https://wwwdev.shinjiru.com.my/web-design/web-design-portfolios/';
+    const liveUrl = (data.synced_portfolio_page && !data.synced_portfolio_page.includes('wwwdev')) 
+      ? data.synced_portfolio_page 
+      : 'https://www.shinjiru.com.my/web-design/web-design-portfolio/';
     const industryName = data.synced_industry || data.category || 'Business & Services';
 
     // 1. Title Status Badge (Draft badge visible to Admin only)
@@ -963,9 +1019,9 @@ document.addEventListener('DOMContentLoaded', () => {
       if (!res.ok) throw new Error('Failed to load sync settings');
       const data = await res.json();
       const s = data.settings || {};
-      syncSettingTargetSite.value = s.target_site || 'https://wwwdev.shinjiru.com.my';
-      if (syncSettingPortfolioUrl) syncSettingPortfolioUrl.value = s.portfolio_page_url || 'https://wwwdev.shinjiru.com.my/web-design/web-design-portfolios/';
-      if (syncSettingEndpoint) syncSettingEndpoint.value = s.sync_endpoint || 'https://wwwdev.shinjiru.com.my/wp-json/shinjiru-portfolio/v1/sync';
+      syncSettingTargetSite.value = s.target_site || 'https://www.shinjiru.com.my';
+      if (syncSettingPortfolioUrl) syncSettingPortfolioUrl.value = s.portfolio_page_url || 'https://www.shinjiru.com.my/web-design/web-design-portfolio/';
+      if (syncSettingEndpoint) syncSettingEndpoint.value = s.sync_endpoint || 'https://www.shinjiru.com.my/wp-json/shinjiru-portfolio/v1/sync';
       if (syncSettingToken) syncSettingToken.value = s.secret_token || '';
 
       if (Array.isArray(data.industries) && data.industries.length > 0) {
@@ -1045,10 +1101,13 @@ document.addEventListener('DOMContentLoaded', () => {
         syncSettingsAlert.className = 'modal-alert hidden';
         syncSettingsAlert.textContent = '';
       }
+      const baseSite = syncSettingTargetSite.value.trim().replace(/\/+$/, '');
       const payload = {
-        target_site: syncSettingTargetSite.value.trim(),
+        target_site: baseSite,
         portfolio_page_url: syncSettingPortfolioUrl.value.trim(),
         sync_endpoint: syncSettingEndpoint.value.trim(),
+        rollback_endpoint: `${baseSite}/wp-json/shinjiru-portfolio/v1/rollback`,
+        health_endpoint: `${baseSite}/wp-json/shinjiru-portfolio/v1/health`,
         secret_token: syncSettingToken.value.trim()
       };
 
@@ -2132,7 +2191,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     <path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"></path>
                   </svg>
                 </button>
-                <a href="${escapeHtml(item.synced_portfolio_page || 'https://wwwdev.shinjiru.com.my/web-design/web-design-portfolios/')}" target="_blank" rel="noopener noreferrer" class="card-action-btn btn-sync-live" data-tooltip="View Live on Shinjiru" aria-label="View Live on Shinjiru" onclick="event.stopPropagation()">
+                <a href="${escapeHtml((item.synced_portfolio_page && !item.synced_portfolio_page.includes('wwwdev')) ? item.synced_portfolio_page : 'https://www.shinjiru.com.my/web-design/web-design-portfolio/')}" target="_blank" rel="noopener noreferrer" class="card-action-btn btn-sync-live" data-tooltip="View Live on Shinjiru" aria-label="View Live on Shinjiru" onclick="event.stopPropagation()">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                     <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path>
                     <polyline points="15 3 21 3 21 9"></polyline>

@@ -172,6 +172,7 @@ class SyncPublishRequest(BaseModel):
 
 class SyncRollbackRequest(BaseModel):
     slug: str
+    force: Optional[bool] = False
 
 class SyncConfirmRequest(BaseModel):
     slug: str
@@ -954,14 +955,33 @@ async def rollback_sync_endpoint(req: SyncRollbackRequest, request: Request):
         raise HTTPException(status_code=404, detail="Showcase not found in history.")
 
     settings = get_sync_settings()
+    remote_page = target.get("synced_portfolio_page") or target.get("synced_remote_url") or ""
+
+    # Force rollback requested
+    if req.force:
+        updates = {
+            "sync_status": "draft",
+            "rolled_back_at": datetime.now(timezone.utc).isoformat(),
+            "rolled_back_by": user.get("username", "admin"),
+            "synced_portfolio_page": None,
+            "synced_remote_url": None
+        }
+        updated_item = update_history_item(slug, updates)
+        return {
+            "success": True,
+            "message": f"Showcase '{slug}' was force-reset to draft.",
+            "showcase": updated_item
+        }
 
     try:
-        res = rollback_showcase_from_shinjiru(slug)
+        res = rollback_showcase_from_shinjiru(slug, remote_url=remote_page)
         if res.get("success"):
             updates = {
                 "sync_status": "draft",
                 "rolled_back_at": datetime.now(timezone.utc).isoformat(),
-                "rolled_back_by": user.get("username", "admin")
+                "rolled_back_by": user.get("username", "admin"),
+                "synced_portfolio_page": None,
+                "synced_remote_url": None
             }
             updated_item = update_history_item(slug, updates)
             return {
@@ -972,6 +992,21 @@ async def rollback_sync_endpoint(req: SyncRollbackRequest, request: Request):
             }
     except Exception as e:
         print(f"Direct rollback failed from server: {e}. Handing off to client fallback...")
+        # If legacy wwdev and current target is production, auto-revert to draft
+        if "wwwdev" in remote_page and "wwwdev" not in settings.get("target_site", ""):
+            updates = {
+                "sync_status": "draft",
+                "rolled_back_at": datetime.now(timezone.utc).isoformat(),
+                "rolled_back_by": user.get("username", "admin"),
+                "synced_portfolio_page": None,
+                "synced_remote_url": None
+            }
+            updated_item = update_history_item(slug, updates)
+            return {
+                "success": True,
+                "message": f"Showcase '{slug}' was linked to legacy dev site; reset locally to draft.",
+                "showcase": updated_item
+            }
 
     # Dual-Path Resilient Architecture: Hand off rollback to browser client
     return {
@@ -994,7 +1029,9 @@ async def confirm_rollback_endpoint(req: SyncRollbackRequest, request: Request):
     updates = {
         "sync_status": "draft",
         "rolled_back_at": datetime.now(timezone.utc).isoformat(),
-        "rolled_back_by": user.get("username", "admin")
+        "rolled_back_by": user.get("username", "admin"),
+        "synced_portfolio_page": None,
+        "synced_remote_url": None
     }
     updated_item = update_history_item(slug, updates)
     return {"success": True, "showcase": updated_item}
