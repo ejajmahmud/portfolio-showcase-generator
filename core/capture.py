@@ -226,39 +226,45 @@ window.outerHeight = 1728;
 """
 
 LOCK_SLIDERS_JS = """() => {
-    // 1. Dispatch resize and orientation events to trigger viewport recalculation
+    // 1. Swiper (Elementor Swiper, standard Swiper, [class*="swiper-container"], .swiper, .e-n-carousel, .elementor-widget-n-carousel)
     try {
-        window.dispatchEvent(new Event('resize'));
-        window.dispatchEvent(new Event('orientationchange'));
-    } catch(e) {}
-
-    // 2. Swiper (Elementor Swiper, standard Swiper, [class*="swiper-container"], .swiper)
-    try {
-        const swiperEls = document.querySelectorAll('.swiper, .swiper-container, [class*="swiper-container"], .elementor-main-swiper');
+        const swiperEls = document.querySelectorAll('.swiper, .swiper-container, [class*="swiper-container"], .elementor-main-swiper, .e-n-carousel, .elementor-widget-n-carousel');
         swiperEls.forEach(el => {
             const swiper = el.swiper || (window.jQuery && jQuery(el).data('swiper'));
             if (swiper) {
+                swiper.animating = false;
                 if (swiper.autoplay) {
                     try { swiper.autoplay.stop(); } catch(e) {}
                     try { swiper.autoplay.pause(); } catch(e) {}
                     swiper.params.autoplay = false;
+                    swiper.autoplay.running = false;
+                }
+                if (swiper.wrapperEl) {
+                    swiper.wrapperEl.style.transitionDuration = '0ms';
+                }
+                try {
+                    if (swiper.params && swiper.params.loop) {
+                        if (typeof swiper.loopFix === 'function') swiper.loopFix();
+                        if (typeof swiper.slideToLoop === 'function') {
+                            swiper.slideToLoop(0, 0, false);
+                        } else {
+                            swiper.slideTo(1, 0, false);
+                        }
+                    } else {
+                        swiper.slideTo(0, 0, false);
+                    }
+                } catch(e) {
+                    try { swiper.slideTo(0, 0, false); } catch(e2) {}
                 }
                 try { swiper.updateSize(); } catch(e) {}
                 try { swiper.updateSlides(); } catch(e) {}
                 try { swiper.update(); } catch(e) {}
-                try {
-                    if (typeof swiper.slideToLoop === 'function') {
-                        swiper.slideToLoop(0, 0, false);
-                    } else if (typeof swiper.slideTo === 'function') {
-                        swiper.slideTo(0, 0, false);
-                    }
-                } catch(e) {}
                 try { swiper.updateProgress(); } catch(e) {}
             }
         });
     } catch(e) {}
 
-    // 3. Slick Slider
+    // 2. Slick Slider
     try {
         if (window.jQuery && jQuery.fn && jQuery.fn.slick) {
             jQuery('.slick-slider').each(function() {
@@ -271,7 +277,7 @@ LOCK_SLIDERS_JS = """() => {
         }
     } catch(e) {}
 
-    // 4. Owl Carousel
+    // 3. Owl Carousel
     try {
         if (window.jQuery && jQuery.fn && jQuery.fn.owlCarousel) {
             jQuery('.owl-carousel').each(function() {
@@ -284,7 +290,7 @@ LOCK_SLIDERS_JS = """() => {
         }
     } catch(e) {}
 
-    // 5. Flickity
+    // 4. Flickity
     try {
         if (window.Flickity) {
             document.querySelectorAll('.flickity-enabled').forEach(el => {
@@ -300,7 +306,7 @@ LOCK_SLIDERS_JS = """() => {
         }
     } catch(e) {}
 
-    // 6. Splide
+    // 5. Splide
     try {
         document.querySelectorAll('.splide').forEach(el => {
             if (el.splide) {
@@ -315,7 +321,7 @@ LOCK_SLIDERS_JS = """() => {
         });
     } catch(e) {}
 
-    // 7. Slider Revolution / RevSlider
+    // 6. Slider Revolution / RevSlider
     try {
         if (window.jQuery && jQuery.fn && jQuery.fn.revolution) {
             jQuery('.rev_slider').each(function() {
@@ -327,7 +333,7 @@ LOCK_SLIDERS_JS = """() => {
         }
     } catch(e) {}
 
-    // 8. Tiny Slider (tns)
+    // 7. Tiny Slider (tns)
     try {
         if (window.tns) {
             document.querySelectorAll('.tns-slider').forEach(el => {
@@ -341,7 +347,7 @@ LOCK_SLIDERS_JS = """() => {
         }
     } catch(e) {}
 
-    // 9. Freeze CSS transitions on slider tracks to avoid mid-animation frames
+    // 8. Freeze CSS transitions on slider tracks to avoid mid-animation frames
     try {
         const sliderTracks = document.querySelectorAll(
             '.swiper-wrapper, .slick-track, .owl-stage, .tns-slider, .splide__track, .rev_slider'
@@ -352,7 +358,7 @@ LOCK_SLIDERS_JS = """() => {
         });
     } catch(e) {}
 
-    // 10. Re-enforce scroll at (0, 0)
+    // 9. Re-enforce scroll at (0, 0)
     try {
         window.scrollTo(0, 0);
         document.documentElement.scrollTop = 0;
@@ -365,7 +371,7 @@ CHALLENGE_KEYWORDS = [
     "verify", "challenge", "attention required", "cloudflare", "ddos-guard"
 ]
 
-def wait_for_page_ready(page, max_wait=30, stabilization_delay=2.0, hide_banners=True, progress_callback=None):
+def wait_for_page_ready(page, max_wait=30, stabilization_delay=2.0, hide_banners=True, trigger_lazy_scroll=True, progress_callback=None):
     """
     Guarantees the page is fully loaded and not stuck on a Cloudflare / interstitial challenge.
     """
@@ -400,6 +406,13 @@ def wait_for_page_ready(page, max_wait=30, stabilization_delay=2.0, hide_banners
     except Exception:
         pass
 
+    # 2b. EARLY LOCK: Freeze autoplay and lock sliders immediately upon page load!
+    # This prevents carousels from rotating during lazy-load scrolling and pop-up dismissal.
+    try:
+        page.evaluate(LOCK_SLIDERS_JS)
+    except Exception:
+        pass
+
     # 3. Proactive dismissal of cookie consent, enter site, and commercial popups
     if hide_banners:
         try:
@@ -412,46 +425,47 @@ def wait_for_page_ready(page, max_wait=30, stabilization_delay=2.0, hide_banners
             pass
 
     # 4. Trigger lazy-loaded images by scrolling through the viewport, then scroll back to top
-    try:
-        page.evaluate("""() => new Promise(resolve => {
-            let y = 0;
-            const step = 400;
-            const max = Math.min(document.body.scrollHeight || 2000, 2400);
-            const interval = setInterval(() => {
-                y += step;
-                window.scrollTo(0, y);
-                if (y >= max) {
-                    clearInterval(interval);
-                    window.scrollTo(0, 0);
-                    document.documentElement.scrollTop = 0;
-                    document.body.scrollTop = 0;
-                    setTimeout(resolve, 350);
-                }
-            }, 80);
-        })""")
-    except Exception:
-        pass
-
-    # Strictly enforce scroll is at (0, 0)
-    try:
-        page.evaluate("""() => {
-            window.scrollTo(0, 0);
-            document.documentElement.scrollTop = 0;
-            document.body.scrollTop = 0;
-        }""")
-    except Exception:
-        pass
-
-    # Second pass dismissal in case scrolling triggered delayed promotional popups
-    if hide_banners:
+    if trigger_lazy_scroll:
         try:
-            dismiss_popups_and_dialogs(page)
+            page.evaluate("""() => new Promise(resolve => {
+                let y = 0;
+                const step = 400;
+                const max = Math.min(document.body.scrollHeight || 2000, 2400);
+                const interval = setInterval(() => {
+                    y += step;
+                    window.scrollTo(0, y);
+                    if (y >= max) {
+                        clearInterval(interval);
+                        window.scrollTo(0, 0);
+                        document.documentElement.scrollTop = 0;
+                        document.body.scrollTop = 0;
+                        setTimeout(resolve, 350);
+                    }
+                }, 80);
+            })""")
         except Exception:
             pass
+
+        # Strictly enforce scroll is at (0, 0)
         try:
-            page.add_style_tag(content=CLEANUP_CSS)
+            page.evaluate("""() => {
+                window.scrollTo(0, 0);
+                document.documentElement.scrollTop = 0;
+                document.body.scrollTop = 0;
+            }""")
         except Exception:
             pass
+
+        # Second pass dismissal in case scrolling triggered delayed promotional popups
+        if hide_banners:
+            try:
+                dismiss_popups_and_dialogs(page)
+            except Exception:
+                pass
+            try:
+                page.add_style_tag(content=CLEANUP_CSS)
+            except Exception:
+                pass
 
     # 5. Wait for web fonts
     try:
@@ -538,7 +552,7 @@ def capture_website(
                 pass
                 
         # Smart wait for Cloudflare & full load
-        wait_for_page_ready(page, max_wait=30, stabilization_delay=delay, hide_banners=hide_banners, progress_callback=progress_callback)
+        wait_for_page_ready(page, max_wait=30, stabilization_delay=delay, hide_banners=hide_banners, trigger_lazy_scroll=True, progress_callback=progress_callback)
         
         title_raw = page.title().strip()
         if title_raw and not any(term in title_raw.lower() for term in CHALLENGE_KEYWORDS):
@@ -558,7 +572,7 @@ def capture_website(
             progress_callback("tablet", "Switching to Tablet view (iPad 810x1080 @2x)...")
             
         page.set_viewport_size({"width": 810, "height": 1080})
-        wait_for_page_ready(page, max_wait=10, stabilization_delay=1.0, hide_banners=hide_banners)
+        wait_for_page_ready(page, max_wait=10, stabilization_delay=1.0, hide_banners=hide_banners, trigger_lazy_scroll=False)
         try:
             page.evaluate(LOCK_SLIDERS_JS)
             page.wait_for_timeout(350)
@@ -571,7 +585,7 @@ def capture_website(
             progress_callback("mobile", "Switching to Mobile view (iPhone 17 Pro Max 440x956)...")
             
         page.set_viewport_size({"width": 440, "height": 956})
-        wait_for_page_ready(page, max_wait=10, stabilization_delay=1.0, hide_banners=hide_banners)
+        wait_for_page_ready(page, max_wait=10, stabilization_delay=1.0, hide_banners=hide_banners, trigger_lazy_scroll=False)
         try:
             page.evaluate(LOCK_SLIDERS_JS)
             page.wait_for_timeout(350)
