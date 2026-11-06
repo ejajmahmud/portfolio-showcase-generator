@@ -15,6 +15,7 @@
 
 import os
 import time
+from PIL import Image
 from playwright.sync_api import sync_playwright
 
 CLEANUP_CSS = """
@@ -366,6 +367,33 @@ LOCK_SLIDERS_JS = """() => {
     } catch(e) {}
 }"""
 
+HIDE_STICKY_JS = """() => {
+    window.__hiddenStickyElements = [];
+    document.querySelectorAll('*').forEach(el => {
+        try {
+            const style = window.getComputedStyle(el);
+            if (style.position === 'fixed' || style.position === 'sticky') {
+                const rect = el.getBoundingClientRect();
+                if (rect.top <= 60 && rect.bottom > 0 && rect.width > 200 && rect.height < 300) {
+                    window.__hiddenStickyElements.push({ el, origVisibility: el.style.visibility });
+                    el.style.visibility = 'hidden';
+                }
+            }
+        } catch(e) {}
+    });
+}"""
+
+RESTORE_STICKY_JS = """() => {
+    if (window.__hiddenStickyElements) {
+        for (const item of window.__hiddenStickyElements) {
+            try {
+                item.el.style.visibility = item.origVisibility || '';
+            } catch(e) {}
+        }
+        window.__hiddenStickyElements = [];
+    }
+}"""
+
 CHALLENGE_KEYWORDS = [
     "moment", "just a moment", "checking your browser",
     "verify", "challenge", "attention required", "cloudflare", "ddos-guard"
@@ -527,10 +555,12 @@ def capture_website(
         )
         
         # Shared context so Cloudflare clearance cookies persist across viewports
-        # Desktop viewport is set to 1440x1728 (5:6 aspect ratio) to capture the natural scrolled
-        # content below the 100vh fold, perfectly filling the tall desktop portfolio card without stretching or cropping!
+        # Standard desktop viewport 1440x900 @2x (retina = 2880x1800).
+        # We start with 1440x900 so full-height hero banners (100vh) render with their natural desktop
+        # proportions rather than ballooning to 1728px. Then we use FastStone-style scrolling capture
+        # to trigger all scroll/entrance animations and stitch seamlessly to 1440x1728 (2880x3456 @2x).
         context = browser.new_context(
-            viewport={"width": 1440, "height": 1728},
+            viewport={"width": 1440, "height": 900},
             device_scale_factor=2,
             user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
             locale="en-US"
@@ -552,20 +582,131 @@ def capture_website(
                 pass
                 
         # Smart wait for Cloudflare & full load
-        wait_for_page_ready(page, max_wait=30, stabilization_delay=delay, hide_banners=hide_banners, trigger_lazy_scroll=True, progress_callback=progress_callback)
+        wait_for_page_ready(page, max_wait=30, stabilization_delay=delay, hide_banners=hide_banners, trigger_lazy_scroll=False, progress_callback=progress_callback)
         
         title_raw = page.title().strip()
         if title_raw and not any(term in title_raw.lower() for term in CHALLENGE_KEYWORDS):
             page_title = title_raw
             
         if progress_callback:
-            progress_callback("desktop_snap", "Capturing Desktop view (Retina 1440x1728 @2x)...")
+            progress_callback("desktop_snap", "Capturing Desktop view with scroll animation stitching (1440x1728 @2x)...")
+            
+        # Ensure Slide 0 is active and locked before initial screenshot
         try:
             page.evaluate(LOCK_SLIDERS_JS)
-            page.wait_for_timeout(350)
+            page.wait_for_timeout(300)
         except Exception:
             pass
-        page.screenshot(path=desktop_path)
+
+        # FastStone-style Scrolling Capture:
+        # Shot 1: Top of page at Y=0 (captures navbar and natural hero banner)
+        shot1_path = os.path.join(output_dir, "raw_desktop_shot1.png")
+        page.screenshot(path=shot1_path)
+
+        # Smoothly scroll down to trigger all scroll entrance animations (Elementor, WOW.js, AOS, etc.)
+        try:
+            page.evaluate("""() => new Promise(resolve => {
+                let y = 0;
+                const maxScroll = Math.max(0, (document.documentElement.scrollHeight || document.body.scrollHeight) - window.innerHeight);
+                const target = Math.min(maxScroll, 1800);
+                if (target <= 0) { resolve(); return; }
+                const step = 60;
+                const timer = setInterval(() => {
+                    y = Math.min(y + step, target);
+                    window.scrollTo(0, y);
+                    if (y >= target) {
+                        clearInterval(timer);
+                        resolve();
+                    }
+                }, 20);
+            })""")
+            page.wait_for_timeout(600)
+        except Exception:
+            pass
+
+        # Target desktop height is 1728 CSS px (2880x3456 retina)
+        # Viewport height is 900 CSS px (2880x1800 retina)
+        # Required scroll offset for Shot 2 is 1728 - 900 = 828 CSS px
+        try:
+            max_scroll = page.evaluate("() => Math.max(0, (document.documentElement.scrollHeight || document.body.scrollHeight) - window.innerHeight)")
+        except Exception:
+            max_scroll = 828
+
+        if max_scroll >= 828:
+            # Scroll to Y=828 so document Y=828 to 1728 is rendered in the viewport
+            page.evaluate("window.scrollTo(0, 828)")
+            page.wait_for_timeout(400)
+            
+            # Hide sticky headers during Shot 2 to prevent duplicate headers in the middle
+            try:
+                page.evaluate(HIDE_STICKY_JS)
+                page.wait_for_timeout(100)
+            except Exception:
+                pass
+                
+            shot2_path = os.path.join(output_dir, "raw_desktop_shot2.png")
+            page.screenshot(path=shot2_path)
+            
+            try:
+                page.evaluate(RESTORE_STICKY_JS)
+            except Exception:
+                pass
+
+            # Stitch Shot 1 (Y: 0 to 900) and Shot 2 (Y: 900 to 1728)
+            im1 = Image.open(shot1_path)
+            im2 = Image.open(shot2_path)
+            # In Shot 2 (starting at Y=828), document Y=900 is at offset (900 - 828) * 2 = 144 retina px
+            # Required height: (1728 - 900) * 2 = 1656 retina px (144 + 1656 = 1800)
+            crop2 = im2.crop((0, 144, 2880, 1800))
+            stitched = Image.new('RGBA', (2880, 3456))
+            stitched.paste(im1, (0, 0))
+            stitched.paste(crop2, (0, 1800))
+            stitched.save(desktop_path, "PNG")
+
+            for temp_p in (shot1_path, shot2_path):
+                if os.path.exists(temp_p):
+                    try:
+                        os.remove(temp_p)
+                    except Exception:
+                        pass
+        elif max_scroll > 0:
+            # Page has some scroll room but less than 828px
+            page.evaluate(f"window.scrollTo(0, {max_scroll})")
+            page.wait_for_timeout(400)
+            shot2_path = os.path.join(output_dir, "raw_desktop_shot2.png")
+            page.screenshot(path=shot2_path)
+            im1 = Image.open(shot1_path)
+            im2 = Image.open(shot2_path)
+            offset_y = int((900 - max_scroll) * 2)
+            crop2 = im2.crop((0, offset_y, 2880, 1800))
+            stitched = Image.new('RGBA', (2880, 3456), (255, 255, 255, 255))
+            stitched.paste(im1, (0, 0))
+            stitched.paste(crop2, (0, 1800))
+            stitched.save(desktop_path, "PNG")
+            for temp_p in (shot1_path, shot2_path):
+                if os.path.exists(temp_p):
+                    try:
+                        os.remove(temp_p)
+                    except Exception:
+                        pass
+        else:
+            # Single-screen page (no scroll)
+            im1 = Image.open(shot1_path)
+            stitched = Image.new('RGBA', (2880, 3456), (255, 255, 255, 255))
+            stitched.paste(im1, (0, 0))
+            stitched.save(desktop_path, "PNG")
+            if os.path.exists(shot1_path):
+                try:
+                    os.remove(shot1_path)
+                except Exception:
+                    pass
+
+        # Reset scroll to top before tablet/mobile
+        try:
+            page.evaluate("window.scrollTo(0, 0)")
+            page.wait_for_timeout(300)
+        except Exception:
+            pass
         
         # 2. Tablet View Capture (iPad: 810x1080 @2x -> 1620x2160)
         if progress_callback:
