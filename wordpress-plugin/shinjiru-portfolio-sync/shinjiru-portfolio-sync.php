@@ -3,7 +3,7 @@
  * Plugin Name: Shinjiru Portfolio Showcase Sync
  * Plugin URI: https://www.shinjiru.com.my
  * Description: Real-time synchronization bridge between Portfolio Showcase Studio and the Shinjiru Web Design Portfolio page. Includes zero-style-interference rendering and instant reversible rollbacks.
- * Version: 1.0.0
+ * Version: 1.1.0
  * Author: Ejaj Mahmud / Shinjiru Technology
  * Author URI: https://www.shinjiru.com.my
  * License: Proprietary
@@ -19,6 +19,8 @@ class Shinjiru_Portfolio_Sync {
     const OPTION_TOKEN = 'shinjiru_portfolio_sync_token';
     const OPTION_LOG = 'shinjiru_portfolio_sync_log';
     const UPLOAD_SUBDIR = 'portfolio-showcases';
+    const PLUGIN_VERSION = '1.1.0';
+    const UPDATE_MANIFEST_URL = 'https://raw.githubusercontent.com/ejajmahmud/portfolio-showcase-generator/main/wordpress-plugin/shinjiru-portfolio-sync/update.json';
 
     private static $instance = null;
 
@@ -53,6 +55,25 @@ class Shinjiru_Portfolio_Sync {
 
         // Register shortcode for flexible placement in Elementor, Gutenberg, or any page
         add_shortcode('shinjiru_portfolio_showcase', array($this, 'shortcode_render_cards'));
+
+        // WordPress native self-updater (allows 1-click updates from WP Admin -> Plugins)
+        add_filter('pre_set_site_transient_update_plugins', array($this, 'check_for_plugin_update'));
+        add_filter('plugins_api', array($this, 'plugin_info_popup'), 20, 3);
+    }
+
+    /**
+     * Check if an Origin header is in the allowed list
+     */
+    private function is_allowed_origin($origin) {
+        if (empty($origin)) {
+            return false;
+        }
+        $allowed = apply_filters('shinjiru_portfolio_allowed_origins', array(
+            'https://portfolio.six.my',
+            'https://www.shinjiru.com.my',
+            'https://shinjiru.com.my',
+        ));
+        return in_array(rtrim($origin, '/'), $allowed, true);
     }
 
     /**
@@ -75,8 +96,8 @@ class Shinjiru_Portfolio_Sync {
      */
     public function handle_rest_pre_serve_cors($served, $result, $request, $server) {
         $origin = get_http_origin();
-        if ($origin) {
-            header('Access-Control-Allow-Origin: ' . $origin);
+        if ($this->is_allowed_origin($origin)) {
+            header('Access-Control-Allow-Origin: ' . esc_url_raw($origin));
             header('Access-Control-Allow-Methods: POST, GET, OPTIONS, PUT, DELETE');
             header('Access-Control-Allow-Credentials: true');
             header('Access-Control-Allow-Headers: Authorization, Content-Type, X-WP-Nonce, X-Shinjiru-Sync-Token, x-shinjiru-sync-token, sync_token');
@@ -96,10 +117,13 @@ class Shinjiru_Portfolio_Sync {
             (isset($_SERVER['REQUEST_URI']) && strpos($_SERVER['REQUEST_URI'], '/shinjiru-portfolio/') !== false) ||
             (isset($_GET['rest_route']) && strpos($_GET['rest_route'], '/shinjiru-portfolio/') !== false)
         )) {
-            header("Access-Control-Allow-Origin: " . $_SERVER['HTTP_ORIGIN']);
-            header("Access-Control-Allow-Methods: POST, GET, OPTIONS, PUT, DELETE");
-            header("Access-Control-Allow-Credentials: true");
-            header("Access-Control-Allow-Headers: Authorization, Content-Type, X-WP-Nonce, X-Shinjiru-Sync-Token, x-shinjiru-sync-token, sync_token");
+            $origin = $_SERVER['HTTP_ORIGIN'];
+            if ($this->is_allowed_origin($origin)) {
+                header("Access-Control-Allow-Origin: " . esc_url_raw($origin));
+                header("Access-Control-Allow-Methods: POST, GET, OPTIONS, PUT, DELETE");
+                header("Access-Control-Allow-Credentials: true");
+                header("Access-Control-Allow-Headers: Authorization, Content-Type, X-WP-Nonce, X-Shinjiru-Sync-Token, x-shinjiru-sync-token, sync_token");
+            }
             if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
                 status_header(200);
                 exit();
@@ -168,20 +192,12 @@ class Shinjiru_Portfolio_Sync {
             $header_token = $request->get_header('x-shinjiru-sync-token');
         }
 
-        // 3. Check JSON body sync_token
+        // 3. Check JSON body sync_token (never accept tokens in URL query parameters)
         if (empty($header_token)) {
             $json_params = $request->get_json_params();
             if (!empty($json_params['sync_token'])) {
                 $header_token = $json_params['sync_token'];
             }
-        }
-
-        // 4. Check request query / body params
-        if (empty($header_token)) {
-            $header_token = $request->get_param('sync_token');
-        }
-        if (empty($header_token) && isset($_REQUEST['sync_token'])) {
-            $header_token = $_REQUEST['sync_token'];
         }
 
         if (empty($header_token) || !hash_equals($token, trim($header_token))) {
@@ -199,7 +215,7 @@ class Shinjiru_Portfolio_Sync {
         return rest_ensure_response(array(
             'status' => 'healthy',
             'service' => 'shinjiru-portfolio-sync',
-            'version' => '1.0.0',
+            'version' => self::PLUGIN_VERSION,
             'total_synced_items' => count($items),
             'timestamp' => current_time('mysql'),
         ));
@@ -245,9 +261,9 @@ class Shinjiru_Portfolio_Sync {
             if (preg_match('/^data:image\/(\w+);base64,/', $image_base64, $type)) {
                 $image_base64 = substr($image_base64, strpos($image_base64, ',') + 1);
             }
-            $image_data = base64_decode($image_base64);
-            if ($image_data === false) {
-                return new WP_Error('invalid_base64', 'Provided image data is not valid base64.', array('status' => 400));
+            $image_data = base64_decode($image_base64, true);
+            if ($image_data === false || @getimagesizefromstring($image_data) === false) {
+                return new WP_Error('invalid_base64', 'Provided image data is not a valid image.', array('status' => 400));
             }
 
             $filename = $slug . '.webp';
@@ -261,15 +277,27 @@ class Shinjiru_Portfolio_Sync {
             file_put_contents($file_path, $image_data);
             $image_url = $target_url . '/' . $filename;
         } elseif (!empty($image_url_param)) {
+            if (!$this->is_allowed_image_url($image_url_param)) {
+                return new WP_Error('forbidden_image_url', 'Image URL host is not allowed.', array('status' => 403));
+            }
+
             $filename = $slug . '.webp';
             $file_path = $target_dir . '/' . $filename;
-            
-            $response = wp_remote_get($image_url_param, array('timeout' => 30, 'sslverify' => false));
+
+            $response = wp_safe_remote_get($image_url_param, array(
+                'timeout' => 30,
+                'sslverify' => true,
+                'reject_unsafe_urls' => true,
+            ));
             if (!is_wp_error($response) && wp_remote_retrieve_response_code($response) === 200) {
-                file_put_contents($file_path, wp_remote_retrieve_body($response));
+                $body = wp_remote_retrieve_body($response);
+                if (@getimagesizefromstring($body) === false) {
+                    return new WP_Error('invalid_remote_image', 'Remote URL did not return a valid image.', array('status' => 400));
+                }
+                file_put_contents($file_path, $body);
                 $image_url = $target_url . '/' . $filename;
             } else {
-                $image_url = $image_url_param;
+                return new WP_Error('image_fetch_failed', 'Failed to fetch image from allowed URL.', array('status' => 502));
             }
         }
 
@@ -705,6 +733,108 @@ class Shinjiru_Portfolio_Sync {
             </table>
         </div>
         <?php
+    }
+
+    /**
+     * Validate image_url against an explicit allowlist and block internal/private hosts (SSRF protection)
+     */
+    private function is_allowed_image_url($url) {
+        $parsed = wp_parse_url($url);
+        if (!$parsed || empty($parsed['scheme']) || empty($parsed['host'])) {
+            return false;
+        }
+        if (strtolower($parsed['scheme']) !== 'https') {
+            return false;
+        }
+
+        $host = strtolower($parsed['host']);
+        // Block internal, localhost, or private IP targets
+        if ($host === 'localhost' || strpos($host, 'internal.') === 0 || substr($host, -6) === '.local' || substr($host, -9) === '.internal') {
+            return false;
+        }
+        if (filter_var($host, FILTER_VALIDATE_IP)) {
+            if (!filter_var($host, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE)) {
+                return false;
+            }
+        }
+
+        $allowed_hosts = apply_filters('shinjiru_portfolio_allowed_image_hosts', array(
+            'portfolio.six.my',
+            'www.shinjiru.com.my',
+            'shinjiru.com.my',
+        ));
+        return in_array($host, $allowed_hosts, true);
+    }
+
+    /**
+     * WordPress native self-updater: check update.json for newer plugin releases
+     */
+    public function check_for_plugin_update($transient) {
+        if (empty($transient->checked)) {
+            return $transient;
+        }
+
+        $remote = get_transient('shinjiru_portfolio_update_manifest');
+        if ($remote === false) {
+            $response = wp_safe_remote_get(self::UPDATE_MANIFEST_URL, array('timeout' => 10, 'sslverify' => true));
+            if (is_wp_error($response) || wp_remote_retrieve_response_code($response) !== 200) {
+                return $transient;
+            }
+            $remote = json_decode(wp_remote_retrieve_body($response));
+            if (!is_object($remote) || empty($remote->version)) {
+                return $transient;
+            }
+            set_transient('shinjiru_portfolio_update_manifest', $remote, 6 * HOUR_IN_SECONDS);
+        }
+
+        $plugin_file = plugin_basename(__FILE__);
+        if (version_compare(self::PLUGIN_VERSION, $remote->version, '<')) {
+            $res = new stdClass();
+            $res->slug = 'shinjiru-portfolio-sync';
+            $res->plugin = $plugin_file;
+            $res->new_version = $remote->version;
+            $res->url = $remote->homepage ?? 'https://github.com/ejajmahmud/portfolio-showcase-generator';
+            $res->package = $remote->download_url;
+            $res->tested = $remote->tested ?? '6.7';
+            $res->requires_php = $remote->requires_php ?? '7.4';
+            $transient->response[$plugin_file] = $res;
+        }
+
+        return $transient;
+    }
+
+    /**
+     * WordPress "View version details" modal info
+     */
+    public function plugin_info_popup($result, $action, $args) {
+        if ($action !== 'plugin_information' || empty($args->slug) || $args->slug !== 'shinjiru-portfolio-sync') {
+            return $result;
+        }
+
+        $response = wp_safe_remote_get(self::UPDATE_MANIFEST_URL, array('timeout' => 10, 'sslverify' => true));
+        if (is_wp_error($response) || wp_remote_retrieve_response_code($response) !== 200) {
+            return $result;
+        }
+        $remote = json_decode(wp_remote_retrieve_body($response));
+        if (!is_object($remote) || empty($remote->version)) {
+            return $result;
+        }
+
+        $info = new stdClass();
+        $info->name = 'Shinjiru Portfolio Showcase Sync';
+        $info->slug = 'shinjiru-portfolio-sync';
+        $info->version = $remote->version;
+        $info->author = '<a href="https://www.shinjiru.com.my">Ejaj Mahmud / Shinjiru Technology</a>';
+        $info->homepage = $remote->homepage ?? 'https://github.com/ejajmahmud/portfolio-showcase-generator';
+        $info->download_link = $remote->download_url;
+        $info->requires = $remote->requires ?? '5.8';
+        $info->tested = $remote->tested ?? '6.7';
+        $info->requires_php = $remote->requires_php ?? '7.4';
+        $info->sections = array(
+            'description' => 'Real-time synchronization bridge between Portfolio Showcase Studio and the Shinjiru Web Design Portfolio page.',
+            'changelog' => $remote->changelog ?? 'Security hardening (SSRF, CORS, token handling) and native WordPress auto-updater.',
+        );
+        return $info;
     }
 }
 

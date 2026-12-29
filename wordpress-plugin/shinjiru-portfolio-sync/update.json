@@ -1,0 +1,9 @@
+{
+  "version": "1.1.0",
+  "homepage": "https://github.com/ejajmahmud/portfolio-showcase-generator",
+  "download_url": "https://raw.githubusercontent.com/ejajmahmud/portfolio-showcase-generator/main/wordpress-plugin/shinjiru-portfolio-sync.zip",
+  "requires": "5.8",
+  "tested": "6.7",
+  "requires_php": "7.4",
+  "changelog": "<h4>1.1.0</h4><ul><li>Security: Prevented SSRF in image_url fetching via wp_safe_remote_get() and strict host allowlist (blocks internal.* / localhost / private IPs).</li><li>Security: Restricted CORS Origin reflection to trusted domains.</li><li>Security: Removed URL query-string token acceptance; headers/JSON body only.</li><li>Security: Added image magic-byte validation via getimagesizefromstring().</li><li>Feature: Added native WordPress 1-click plugin auto-updater.</li></ul>"
+}
