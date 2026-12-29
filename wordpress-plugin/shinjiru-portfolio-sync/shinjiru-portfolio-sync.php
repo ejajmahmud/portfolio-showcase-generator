@@ -628,6 +628,11 @@ class Shinjiru_Portfolio_Sync {
             echo '<div class="notice notice-success is-dismissible"><p><strong>Success:</strong> New Sync Secret Token generated.</p></div>';
         }
 
+        if (isset($_POST['shinjiru_resync_all']) && check_admin_referer('shinjiru_resync_action', 'shinjiru_resync_nonce')) {
+            $rebuilt = $this->resync_all_assets();
+            echo '<div class="notice notice-success is-dismissible"><p><strong>Re-sync Complete:</strong> Checked ' . intval($rebuilt['checked']) . ' items, rebuilt ' . intval($rebuilt['rebuilt']) . ' missing/broken assets, ' . intval($rebuilt['failed']) . ' failed.</p></div>';
+        }
+
         $items = get_option(self::OPTION_ITEMS, array());
         $token = get_option(self::OPTION_TOKEN);
         $logs = get_option(self::OPTION_LOG, array());
@@ -638,7 +643,12 @@ class Shinjiru_Portfolio_Sync {
             <p style="font-size:14px;color:#555;">Automated, reversible synchronization pipeline connecting <strong>Portfolio Showcase Studio</strong> with Shinjiru Web Design Portfolio.</p>
 
             <div style="background:#fff;border:1px solid #ccd0d4;border-left:4px solid #d50000;padding:16px 20px;margin-bottom:24px;border-radius:4px;box-shadow:0 1px 1px rgba(0,0,0,.04);">
-                <h3 style="margin-top:0;">API Connection Credentials</h3>
+                <h3 style="margin-top:0;">API Connection Credentials &amp; Asset Rebuild</h3>
+                <form method="post" style="margin-bottom:12px;">
+                    <?php wp_nonce_field('shinjiru_resync_action', 'shinjiru_resync_nonce'); ?>
+                    <button type="submit" name="shinjiru_resync_all" value="1" class="button button-primary" style="background:#d50000;border-color:#b00000;">&#8635; Re-sync &amp; Rebuild Missing Assets</button>
+                    <span style="margin-left:10px;color:#666;font-size:12px;">Re-downloads any missing or broken <code>.webp</code> showcase images from <code>portfolio.six.my</code> into local uploads.</span>
+                </form>
                 <table class="form-table" style="margin-top:0;">
                     <tr>
                         <th style="width:200px;">Sync REST Endpoint:</th>
@@ -733,6 +743,75 @@ class Shinjiru_Portfolio_Sync {
             </table>
         </div>
         <?php
+    }
+
+    /**
+     * Re-sync and rebuild missing or broken local showcase assets from portfolio.six.my
+     */
+    private function resync_all_assets() {
+        $items = get_option(self::OPTION_ITEMS, array());
+        if (!is_array($items)) {
+            return array('checked' => 0, 'rebuilt' => 0, 'failed' => 0);
+        }
+
+        $upload_dir = wp_upload_dir();
+        $target_dir = $upload_dir['basedir'] . '/' . self::UPLOAD_SUBDIR;
+        $target_url = $upload_dir['baseurl'] . '/' . self::UPLOAD_SUBDIR;
+        if (!file_exists($target_dir)) {
+            wp_mkdir_p($target_dir);
+        }
+
+        $checked = 0;
+        $rebuilt = 0;
+        $failed = 0;
+
+        foreach ($items as $slug => &$item) {
+            $checked++;
+            $filename = sanitize_title($slug) . '.webp';
+            $file_path = $target_dir . '/' . $filename;
+            $local_url = $target_url . '/' . $filename;
+
+            // Skip if local file already exists and is a valid image
+            if (file_exists($file_path) && filesize($file_path) > 100 && @getimagesize($file_path) !== false) {
+                $item['image_url'] = $local_url;
+                continue;
+            }
+
+            // Try portfolio.six.my export URL first, then fallback to item's existing allowed image_url
+            $candidates = array(
+                'https://portfolio.six.my/exports/' . rawurlencode($slug) . '/' . rawurlencode($slug) . '.webp',
+                'https://portfolio.six.my/exports/' . rawurlencode($slug) . '/' . rawurlencode($slug) . '.png',
+            );
+            if (!empty($item['image_url']) && $this->is_allowed_image_url($item['image_url'])) {
+                $candidates[] = $item['image_url'];
+            }
+
+            $saved = false;
+            foreach ($candidates as $src_url) {
+                $response = wp_safe_remote_get($src_url, array('timeout' => 30, 'sslverify' => true, 'reject_unsafe_urls' => true));
+                if (!is_wp_error($response) && wp_remote_retrieve_response_code($response) === 200) {
+                    $body = wp_remote_retrieve_body($response);
+                    if (@getimagesizefromstring($body) !== false) {
+                        file_put_contents($file_path, $body);
+                        $item['image_url'] = $local_url;
+                        $item['updated_at'] = current_time('mysql');
+                        $saved = true;
+                        $rebuilt++;
+                        break;
+                    }
+                }
+            }
+
+            if (!$saved) {
+                $failed++;
+            }
+        }
+        unset($item);
+
+        update_option(self::OPTION_ITEMS, $items);
+        $this->log_action('RESYNC_REBUILD', 'all', 'Bulk Asset Rebuild', array('checked' => $checked, 'rebuilt' => $rebuilt, 'failed' => $failed));
+
+        return array('checked' => $checked, 'rebuilt' => $rebuilt, 'failed' => $failed);
     }
 
     /**
